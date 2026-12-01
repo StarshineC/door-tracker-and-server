@@ -1,10 +1,12 @@
+from functools import wraps
 import json
 import os
 import threading
 import time
 from datetime import datetime
-from flask import Flask, jsonify, render_template_string
+from flask import Flask, Response, jsonify, render_template_string, request
 from gpiozero import Button, DistanceSensor, LED
+from werkzeug.security import check_password_hash, generate_password_hash
 
 app = Flask(__name__)
 
@@ -116,6 +118,94 @@ def monitor_door():
         time.sleep(0.1)
 
 
+# --- Authentication Configuration ---
+# Replace with your actual username and the hash generated in Step 1
+USER_DATA = {
+    "user": "scrypt:32768:8:1$aP3tdrnJu0U39BxP$2dca44a32a02eba2456a9b9a1d44e882e34d4d2da0ebe0b441af1c0d71eddc9da375ebb8cabefabefd10f7e4e51137ccfa7d638c1d7a9d6d2b0659505744d9c1"  # Insert generated hash here
+}
+
+MAX_ATTEMPTS = 5   # 5 Times
+LOCKOUT_TIME = 300 # 5 Minutes
+
+ip_login_attempts = {}
+
+def is_ip_locked_out(ip):
+    """Check if the requesting IP address is currently locked out."""
+    now = time.time()
+    if ip in ip_login_attempts:
+        record = ip_login_attempts[ip]
+        if record["lockout_until"] > now:
+            return True, int(record["lockout_until"] - now)
+        elif record["lockout_until"] != 0 and record["lockout_until"] <= now:
+            # Lockout period expired; reset tracker for this IP
+            ip_login_attempts[ip] = {"count": 0, "lockout_until": 0}
+    return False, 0
+
+
+def record_failed_attempt(ip):
+    """Increment failed login count for an IP and set lockout if limit reached."""
+    now = time.time()
+    if ip not in ip_login_attempts:
+        ip_login_attempts[ip] = {"count": 0, "lockout_until": 0}
+
+    ip_login_attempts[ip]["count"] += 1
+    current_count = ip_login_attempts[ip]["count"]
+
+    if current_count >= MAX_ATTEMPTS:
+        ip_login_attempts[ip]["lockout_until"] = now + LOCKOUT_TIME
+        print(
+            f"[SECURITY ALERT] IP {ip} locked out for {LOCKOUT_TIME} seconds after {current_count} failed attempts."
+        )
+
+def reset_failed_attempts(ip):
+    """Reset the failure counter upon successful login."""
+    if ip in ip_login_attempts:
+        ip_login_attempts[ip] = {"count": 0, "lockout_until": 0}
+
+
+def check_auth(username, password):
+    """Verifies username and checks salted password hash."""
+    if username in USER_DATA:
+        return check_password_hash(USER_DATA[username], password)
+    return False
+
+
+def requires_auth(f):
+    """Decorator to prompt HTTP Basic Authentication in the browser."""
+
+    @wraps(f)
+    def decorated(*args, **kwargs):
+        client_ip = request.remote_addr
+
+        # 1. Check if IP is currently locked out
+        locked_out, time_remaining = is_ip_locked_out(client_ip)
+        if locked_out:
+            return Response(
+                f"Too many failed login attempts. IP locked out. Try again in {time_remaining} seconds.",
+                429,
+                {"Retry-After": str(time_remaining)},
+            )
+
+        # 2. Check HTTP Basic Auth header
+        auth = request.authorization
+        if not auth or not (
+            auth.username in USER_DATA
+            and check_password_hash(USER_DATA[auth.username], auth.password)
+        ):
+            record_failed_attempt(client_ip)
+            return Response(
+                "Authentication required.",
+                401,
+                {"WWW-Authenticate": 'Basic realm="Login Required"'},
+            )
+
+        # 3. Successful login -> reset lockout state for this IP
+        reset_failed_attempts(client_ip)
+        return f(*args, **kwargs)
+
+    return decorated
+
+
 # --- HTML Dashboard Template ---
 HTML_TEMPLATE = """
 <!DOCTYPE html>
@@ -177,12 +267,14 @@ HTML_TEMPLATE = """
 
 
 @app.route("/")
+@requires_auth
 def index():
     with lock:
         return render_template_string(HTML_TEMPLATE, data=tracker_data)
 
 
 @app.route("/api/status")
+@requires_auth
 def api_status():
     with lock:
         return jsonify(tracker_data)
@@ -196,4 +288,4 @@ if __name__ == "__main__":
     monitor_thread.start()
 
     # Launch Flask server on port 5000 accessible across the local network
-    app.run(host="0.0.0.0", port=5000)
+    app.run(host="0.0.0.0", port=5000, ssl_context=("cert.pem", "key.pem"))
