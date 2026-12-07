@@ -1,3 +1,9 @@
+#   Jonathan Renan Esponilla and John Dixon
+#   Door Tracker with Web Server
+# 
+#   Base code and security adjustments written by Google Gemini Notebook
+#   (See README.md for full information)
+
 from functools import wraps
 import json
 import os
